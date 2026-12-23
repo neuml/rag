@@ -115,6 +115,8 @@ The RAG application has a number of environment variables that can be set to con
 | MAXLENGTH   | Maximum generation length                   | 2048 for topics, 4096 for RAG       |
 | STRIPTHINK  | Strip thinking text from responses          | False                               |
 | CONTEXT     | RAG context size                            | 10                                  |
+| CHUNKSIZE   | Maximum characters per indexed section      | 2000                                |
+| CONTEXTCHARS | Maximum characters of context sent to the LLM | 6000                            |
 | TEXTBACKEND | [Text extraction backend](https://neuml.github.io/txtai/pipeline/data/filetohtml/#txtai.pipeline.FileToHTML.__init__)                     | available                         |
 | DATA        | Optional directory to index data from       | None                                |
 | PERSIST     | Optional directory to save index updates to | None                                |

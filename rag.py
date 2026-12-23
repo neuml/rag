@@ -7,6 +7,7 @@ import re
 
 from glob import glob
 from io import BytesIO
+from queue import Empty
 from uuid import UUID
 
 from PIL import Image
@@ -21,6 +22,50 @@ from txtai.pipeline import Textractor
 
 # Build logger
 logger = st.logger.get_logger(__name__)
+
+
+def chunk(text, size):
+    """
+    Splits text into chunks of up to size characters. Lines are kept together when possible.
+
+    Args:
+        text: input text
+        size: maximum number of characters per chunk
+
+    Returns:
+        list of chunks
+    """
+
+    # Return input as-is when it fits in a single chunk
+    if size <= 0 or len(text) <= size:
+        return [text]
+
+    chunks, lines, length = [], [], 0
+    for line in text.splitlines():
+        # Split lines that are longer than the maximum chunk size
+        while len(line) > size:
+            if lines:
+                chunks.append("\n".join(lines))
+                lines, length = [], 0
+
+            chunks.append(line[:size])
+            line = line[size:]
+
+        if not line:
+            continue
+
+        # Start a new chunk when the line doesn't fit in the current chunk
+        if lines and length + len(line) + 1 > size:
+            chunks.append("\n".join(lines))
+            lines, length = [], 0
+
+        lines.append(line)
+        length += len(line) + (1 if len(lines) > 1 else 0)
+
+    if lines:
+        chunks.append("\n".join(lines))
+
+    return chunks
 
 
 class AutoId:
@@ -429,7 +474,72 @@ context: {context} """
             )
 
         # Extract text
-        return self.textractor(inputs)
+        sections = self.textractor(inputs)
+
+        # Split oversized sections into smaller chunks
+        size = int(os.environ.get("CHUNKSIZE", 2000))
+        if isinstance(inputs, list):
+            sections = [
+                [part for section in result for part in chunk(section, size)]
+                for result in sections
+            ]
+        else:
+            sections = [part for section in sections for part in chunk(section, size)]
+
+        return sections
+
+    def limit(self, context):
+        """
+        Limits context to the maximum number of characters that can fit in the prompt.
+
+        Args:
+            context: list of context text
+
+        Returns:
+            limited context
+        """
+
+        limit = int(os.environ.get("CONTEXTCHARS", 6000))
+
+        results, total = [], 0
+        for text in context:
+            text = text.strip() if text else ""
+            remaining = limit - total
+            if not text:
+                continue
+            if remaining <= 0:
+                break
+
+            # Truncate text that exceeds the remaining context budget
+            text = text[:remaining]
+            results.append(text)
+            total += len(text)
+
+        return results
+
+    def respond(self, response):
+        """
+        Streams an LLM response. Converts generation errors into a response message.
+
+        Args:
+            response: LLM response generator
+
+        Yields:
+            response text
+        """
+
+        try:
+            yield from response
+        except Empty:
+            logger.exception("LLM stream timed out")
+            yield (
+                "\n\n⚠️ The model stopped responding before completing the answer. This typically happens "
+                "when the prompt is too large to process in time. Try lowering `CONTEXT` or `CONTEXTCHARS` "
+                "or adding smaller chunks of data."
+            )
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            logger.exception("LLM generation failed")
+            yield f"\n\n⚠️ The model failed to generate a response: {error}"
 
     def infertopics(self, embeddings, start):
         """
@@ -646,13 +756,17 @@ Text:
                             logger.debug(x)
 
                         # Transform context into a list of text
-                        context = [x["text"] for x in context]
+                        context = self.limit([x["text"] for x in context])
 
                     # Vector RAG
                     else:
                         logger.debug("-----------------CONTEXT----------------")
+                        context = []
                         for x in self.embeddings.search(question, self.context):
                             logger.debug(x)
+                            context.append(x["text"])
+
+                        context = self.limit(context)
 
                     # Run RAG
                     response = self.rag(
@@ -665,7 +779,7 @@ Text:
                     )
 
                     # Render response
-                    response = st.write_stream(response)
+                    response = st.write_stream(self.respond(response))
 
                 st.session_state.messages.append(
                     {"role": "assistant", "content": response}
